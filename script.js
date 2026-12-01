@@ -18,13 +18,13 @@ function isKaohsiungLocation(loc) {
 }
 
 /**
- * 智慧解析與校正地點與廠商（方案 B：支援順序顛倒容錯與自動轉換高雄龍巖）
+ * 智慧解析與校正地點與廠商（支援順序顛倒容錯與自動轉換高雄龍巖）
  */
 function resolveLocationAndVendor(locInput, vendorInput) {
     let location = fixLocationTypo((locInput || '').trim());
     let vendor = fixVendorTypo((vendorInput || '').trim().replace(/[哥姐]/g, ''));
 
-    // 順序容錯（方案 B）：若地點填了龍巖，而廠商填了高雄地名/駐點
+    // 順序容錯：若地點填了龍巖，而廠商填了高雄地名/駐點
     if (/^龍巖/.test(location) && isKaohsiungLocation(vendor)) {
         const temp = location;
         location = fixLocationTypo(vendor);
@@ -38,6 +38,7 @@ function resolveLocationAndVendor(locInput, vendorInput) {
 
     return { location, vendor };
 }
+
 const nameMapping = {
     '勳': '王健勳', '健勳': '王健勳', '千': '林千智', '千智': '林千智', '黑': '郭育帆', '小黑': '郭育帆',
     '潘': '潘信安', '小潘': '潘信安', '魚': '謝瑋育', '鮪魚': '謝瑋育', '郭': '郭鴻億', '小郭': '郭鴻億',
@@ -64,6 +65,25 @@ const OTHER_FEES = {
     '頭七~滿七': 500, '女兒旬': 500, '接體空跑': 500, '退冰': 300, '驗屍/復驗': 500,
     '佈置': 500, '扶棺': 500, '安主/安位': 1000, '返主': 1000, '顧SPA': 500, '教會出殯': 1200, '移靈': 500,
     '移體': 500, '洗穿': 500
+};
+
+const SPECIAL_RULES = {
+    '台南聖恩/龍巖 禮生出殯': 1500,
+    '高雄聖恩 禮生出殯': 1400,
+    '高雄龍巖 禮生扶棺': 1400,
+    '柳營/新營 禮生出殯': 2000,
+    '林園 禮生': 1200,
+    '台南山上鄉 入殮出殯/禮生': 1500,
+    '接臭屍 / 臭臭入殮出殯': '2000 / 2500'
+};
+
+const COMBO_FEES = {
+    '洗穿+化妝+入殮出殯': 2400,
+    '洗穿+入殮出殯': 2200,
+    '化妝/更衣+入殮出殯': 2200,
+    '入殮出殯+禮生': 1900,
+    '加衣/更衣+入殮': 1500,
+    '出殯+回洗': 1500
 };
 
 // Helper Functions
@@ -104,10 +124,11 @@ function isDateLine(line) {
     const t = line.trim();
     return /^(?:\d{4}[\/\-])?\d{1,2}[\/\-]\d{1,2}/.test(t) || /^\d{1,2}月\d{1,2}日?/.test(t);
 }
-// 單純只有日期，沒有工作內容
-function isPureDateLine(line) {
-    const t = line.trim();
-    return /^(?:\d{4}[\/\-])?\d{1,2}[\/\-]\d{1,2}\s*$/.test(t) || /^\d{1,2}月\d{1,2}日?\s*$/.test(t);
+function stripDatePrefix(line) {
+    return line.trim()
+        .replace(/^(?:\d{4}[\/\-])?\d{1,2}[\/\-]\d{1,2}\s*/, '')
+        .replace(/^\d{1,2}月\d{1,2}日?\s*/, '')
+        .trim();
 }
 function isSeparatorLine(line) { return /^[-—─]+$/.test(line.trim()) || line.trim() === ''; }
 function isScheduleLine(line) {
@@ -121,6 +142,15 @@ function isScheduleLine(line) {
     if (/\s\d{1,2}[:\s]?\d{2}\s*$/.test(trimmed)) return true;
     // 格式三：廠商→時間→地點→工作 (松佑 13:30 靜心10 半日)
     if (/^[\u4e00-\u9fa5]+\s+\d{1,2}[:\s]?\d{2}\s+/.test(trimmed)) return true;
+    return false;
+}
+/** 判斷單行是否包含排班場次（包含「日期與場次同行」的情況） */
+function hasScheduleInLine(line) {
+    if (isScheduleLine(line)) return true;
+    if (isDateLine(line)) {
+        const afterDate = stripDatePrefix(line);
+        return Boolean(afterDate && isScheduleLine(afterDate));
+    }
     return false;
 }
 function isCaseNameLine(line) { return line.trim().startsWith('案名：') || line.trim().startsWith('案名:'); }
@@ -305,7 +335,7 @@ function splitNamesAndWork(text, unknownNamesSet = null) {
     return { names, extraWork: rest.join(' ') };
 }
 
-function parseScheduleData(text) {
+function parseScheduleData(text, defaultYear = new Date().getFullYear()) {
     const lines = text.split('\n');
     const results = [];
     let currentDate = '';
@@ -313,13 +343,28 @@ function parseScheduleData(text) {
     let lastScheduleLineNum = 0;
     let currentCaseName = '';
     let currentRitualist = '';
+    let nextRowId = 1;
 
     const unknownNamesSet = new Set();
     const unrecognizedLines = [];
     const orphanSchedules = [];
+    const manualAmountSchedules = [];
+    const manualAmountLineSet = new Set();
     let scheduleCount = 0;
 
-    // 輔助函式：若有未分配人員的場次，建立「（未指定人員）」以防遺漏
+    function recordManualAmountIfNeeded(needsManualCheck) {
+        if (!needsManualCheck || !lastSchedule || manualAmountLineSet.has(lastScheduleLineNum)) return;
+        manualAmountLineSet.add(lastScheduleLineNum);
+        manualAmountSchedules.push({
+            lineNum: lastScheduleLineNum,
+            date: lastSchedule.date,
+            startTime: lastSchedule.startTime,
+            location: lastSchedule.location,
+            workContent: lastSchedule.workContent,
+        });
+    }
+
+    // 輔助函式：將場次建立成「（未指定人員）」列（避免未排人場次被靜默略過）
     function flushPendingSchedule(reason = '未分配人員') {
         if (!lastSchedule) return;
         orphanSchedules.push({
@@ -332,12 +377,15 @@ function parseScheduleData(text) {
         });
 
         const { amount, needsManualCheck } = calculateAmount(lastSchedule.workContent, lastSchedule.vendor, lastSchedule.location);
+        recordManualAmountIfNeeded(needsManualCheck);
+
         let notes = currentRitualist || currentCaseName || '';
         notes = (notes ? notes + '；' : '') + reason;
         if (needsManualCheck) notes = (notes ? notes + '；' : '') + '需人工確認金額';
         if (isProjectVendor(lastSchedule.vendor)) notes = (notes ? notes + '；' : '') + '專案';
 
         results.push({
+            _id: nextRowId++,
             date: lastSchedule.date,
             name: '（未指定人員）',
             startTime: lastSchedule.startTime,
@@ -348,6 +396,7 @@ function parseScheduleData(text) {
             paymentStatus: '未收',
             notes: notes,
             amount2: amount.toString(),
+            needsManualCheck,
             sourceLineStart: lastScheduleLineNum,
             sourceLineEnd: lastScheduleLineNum,
         });
@@ -363,12 +412,15 @@ function parseScheduleData(text) {
             const fullName = convertName(name);
             const isUnknown = unknownNamesSet.has(name);
             const { amount, needsManualCheck } = calculateAmount(lastSchedule.workContent, lastSchedule.vendor, lastSchedule.location);
+            recordManualAmountIfNeeded(needsManualCheck);
+
             let notes = currentRitualist || currentCaseName || '';
             if (isUnknown) notes = (notes ? notes + '；' : '') + `未建檔姓名(${name})`;
             if (needsManualCheck) notes = (notes ? notes + '；' : '') + '需人工確認金額';
             if (isProjectVendor(lastSchedule.vendor)) notes = (notes ? notes + '；' : '') + '專案';
 
             results.push({
+                _id: nextRowId++,
                 date: lastSchedule.date,
                 name: fullName,
                 startTime: lastSchedule.startTime,
@@ -379,6 +431,7 @@ function parseScheduleData(text) {
                 paymentStatus: '未收',
                 notes: notes,
                 amount2: amount.toString(),
+                needsManualCheck,
                 sourceLineStart: lastScheduleLineNum,
                 sourceLineEnd: endLineNum,
             });
@@ -386,6 +439,29 @@ function parseScheduleData(text) {
         lastSchedule = null;
         currentCaseName = '';
         currentRitualist = '';
+    }
+
+    // 統一處理單一場次字串
+    function processScheduleFragment(fragment, lineNum) {
+        const p = parseScheduleLine(fragment);
+        if (!p) return false;
+        scheduleCount++;
+        const { names, extraWork } = splitNamesAndWork(p.workContent, unknownNamesSet);
+        const finalWorkContent = extraWork || p.workContent;
+
+        lastSchedule = {
+            date: currentDate,
+            startTime: p.time,
+            location: p.location,
+            vendor: p.vendor.replace(/[哥姐]/g, ''),
+            workContent: normalizeWorkContent(finalWorkContent),
+        };
+        lastScheduleLineNum = lineNum;
+
+        if (names.length > 0) {
+            commitScheduleWithNames(names, lineNum);
+        }
+        return true;
     }
 
     for (let i = 0; i < lines.length; i++) {
@@ -406,35 +482,15 @@ function parseScheduleData(text) {
             if (fullYearMatch) {
                 currentDate = `${fullYearMatch[1]}/${fullYearMatch[2].padStart(2, '0')}/${fullYearMatch[3].padStart(2, '0')}`;
             } else if (monthDayMatch) {
-                const currentYear = new Date().getFullYear();
-                currentDate = `${currentYear}/${monthDayMatch[1].padStart(2, '0')}/${monthDayMatch[2].padStart(2, '0')}`;
+                currentDate = `${defaultYear}/${monthDayMatch[1].padStart(2, '0')}/${monthDayMatch[2].padStart(2, '0')}`;
             } else if (chineseMatch) {
-                const currentYear = new Date().getFullYear();
-                currentDate = `${currentYear}/${chineseMatch[1].padStart(2, '0')}/${chineseMatch[2].padStart(2, '0')}`;
+                currentDate = `${defaultYear}/${chineseMatch[1].padStart(2, '0')}/${chineseMatch[2].padStart(2, '0')}`;
             }
 
             // 判斷日期後面是否緊接工作內容 (例如 "2/1 06:30橋殯 邑威 出殯")
-            const afterDate = trimmed.replace(/^(?:\d{4}[\/\-])?\d{1,2}[\/\-]\d{1,2}\s*/, '').replace(/^\d{1,2}月\d{1,2}日?\s*/, '').trim();
+            const afterDate = stripDatePrefix(trimmed);
             if (afterDate && isScheduleLine(afterDate)) {
-                const p = parseScheduleLine(afterDate);
-                if (p) {
-                    scheduleCount++;
-                    const { names, extraWork } = splitNamesAndWork(p.workContent, unknownNamesSet);
-                    const finalWorkContent = extraWork || p.workContent;
-
-                    lastSchedule = {
-                        date: currentDate,
-                        startTime: p.time,
-                        location: p.location,
-                        vendor: p.vendor.replace(/[哥姐]/g, ''),
-                        workContent: normalizeWorkContent(finalWorkContent),
-                    };
-                    lastScheduleLineNum = lineNum;
-
-                    if (names.length > 0) {
-                        commitScheduleWithNames(names, lineNum);
-                    }
-                }
+                processScheduleFragment(afterDate, lineNum);
             } else {
                 currentCaseName = '';
                 currentRitualist = '';
@@ -444,25 +500,7 @@ function parseScheduleData(text) {
 
         if (isScheduleLine(line)) {
             flushPendingSchedule();
-
-            const p = parseScheduleLine(line);
-            if (p) {
-                scheduleCount++;
-                const { names, extraWork } = splitNamesAndWork(p.workContent, unknownNamesSet);
-                const finalWorkContent = extraWork || p.workContent;
-
-                lastSchedule = {
-                    date: currentDate,
-                    startTime: p.time,
-                    location: p.location,
-                    vendor: p.vendor.replace(/[哥姐]/g, ''),
-                    workContent: normalizeWorkContent(finalWorkContent),
-                };
-                lastScheduleLineNum = lineNum;
-
-                if (names.length > 0) {
-                    commitScheduleWithNames(names, lineNum);
-                }
+            if (processScheduleFragment(line, lineNum)) {
                 currentCaseName = '';
                 currentRitualist = '';
             }
@@ -513,6 +551,7 @@ function parseScheduleData(text) {
         unrecognizedLines,
         orphanSchedules,
         unknownNames: Array.from(unknownNamesSet),
+        manualAmountSchedules,
     };
 
     return results;
@@ -525,6 +564,7 @@ let filterIssuesOnly = false;
 window.addEventListener('DOMContentLoaded', () => {
     lucide.createIcons();
     renderRules();
+    initYearSelector();
 
     const input = document.getElementById('inputText');
     const parseBtn = document.getElementById('parseBtn');
@@ -533,20 +573,30 @@ window.addEventListener('DOMContentLoaded', () => {
     const copyBtn = document.getElementById('copyBtn');
     const downloadCsvBtn = document.getElementById('downloadCsvBtn');
     const filterIssuesBtn = document.getElementById('filterIssuesBtn');
+    const yearSelect = document.getElementById('defaultYearSelect');
+    const resultBody = document.getElementById('resultBody');
 
     input.addEventListener('input', () => {
         parseBtn.disabled = !input.value.trim();
         updateInputCount();
     });
 
+    // Ctrl + Enter / Cmd + Enter 快速轉換
+    input.addEventListener('keydown', (e) => {
+        if ((e.ctrlKey || e.metaKey) && e.key === 'Enter' && !parseBtn.disabled) {
+            e.preventDefault();
+            parseBtn.click();
+        }
+    });
+
     parseBtn.addEventListener('click', () => {
         const startTime = performance.now();
 
-        // Clear cache for a fresh run
         calculationCache.clear();
 
         filterIssuesOnly = false;
-        parsedData = parseScheduleData(input.value);
+        const selectedYear = yearSelect ? (parseInt(yearSelect.value, 10) || new Date().getFullYear()) : new Date().getFullYear();
+        parsedData = parseScheduleData(input.value, selectedYear);
         if (parsedData.audit) {
             renderAuditBanner(parsedData.audit);
         }
@@ -576,39 +626,61 @@ window.addEventListener('DOMContentLoaded', () => {
         });
     }
 
+    if (resultBody) {
+        resultBody.addEventListener('input', handleTableInlineInput);
+        resultBody.addEventListener('change', handleTableInlineChange);
+    }
+
     nameFilter.addEventListener('input', filterData);
     copyBtn.addEventListener('click', handleCopyToClipboard);
     downloadCsvBtn.addEventListener('click', handleDownloadCsv);
 });
 
+function initYearSelector() {
+    const select = document.getElementById('defaultYearSelect');
+    if (!select) return;
+    const currentYear = new Date().getFullYear();
+    const years = [currentYear - 1, currentYear, currentYear + 1];
+    select.innerHTML = years
+        .map(y => `<option value="${y}" ${y === currentYear ? 'selected' : ''}>${y}</option>`)
+        .join('');
+}
+
 function renderRules() {
     // Name Mapping
     const nameList = document.getElementById('nameMappingList');
-    nameList.innerHTML = Object.entries(nameMapping).map(([k, v]) => `<span>${k} → ${v}</span>`).join('');
+    nameList.innerHTML = Object.entries(nameMapping).map(([k, v]) => `<span>${escapeHtml(k)} → ${escapeHtml(v)}</span>`).join('');
+
+    const renderFeeRows = (entries) => Object.entries(entries).map(([k, v]) =>
+        `<div class="flex justify-between items-center gap-2"><span>${escapeHtml(k)}</span><span class="font-semibold text-slate-800 bg-slate-100 px-2 py-0.5 rounded whitespace-nowrap">${escapeHtml(String(v))}</span></div>`
+    ).join('');
 
     // Main Fees
-    const mainList = document.getElementById('mainFeeList');
-    mainList.innerHTML = Object.entries(MAIN_FEES).map(([k, v]) =>
-        `<div class="flex justify-between items-center"><span>${k}</span><span class="font-semibold text-slate-800 bg-slate-100 px-2 py-0.5 rounded">${v}</span></div>`
-    ).join('');
+    document.getElementById('mainFeeList').innerHTML = renderFeeRows(MAIN_FEES);
 
     // Other Fees
-    const otherList = document.getElementById('otherFeeList');
-    otherList.innerHTML = Object.entries(OTHER_FEES).map(([k, v]) =>
-        `<div class="flex justify-between items-center"><span>${k}</span><span class="font-semibold text-slate-800 bg-slate-100 px-2 py-0.5 rounded">${v}</span></div>`
-    ).join('');
+    document.getElementById('otherFeeList').innerHTML = renderFeeRows(OTHER_FEES);
+
+    // Special Rules & Combo Fees
+    const specialList = document.getElementById('specialRulesList');
+    if (specialList) {
+        specialList.innerHTML =
+            renderFeeRows(SPECIAL_RULES) +
+            '<div class="border-t border-slate-200/70 my-2 pt-2 text-[11px] font-medium text-slate-400">常見組合價</div>' +
+            renderFeeRows(COMBO_FEES);
+    }
 
     // Project Vendors
     const vendorList = document.getElementById('projectVendorList');
     vendorList.innerHTML = projectVendors.map(v =>
-        `<span class="px-2 py-1 bg-slate-100 rounded text-slate-600 border border-slate-200">${v}</span>`
+        `<span class="px-2 py-1 bg-slate-100 rounded text-slate-600 border border-slate-200">${escapeHtml(v)}</span>`
     ).join('');
 }
 
 function updateInputCount() {
     const text = document.getElementById('inputText').value;
     const lines = text.split('\n');
-    const count = lines.filter(line => isScheduleLine(line)).length;
+    const count = lines.filter(line => hasScheduleInLine(line)).length;
     const badge = document.getElementById('inputCountBadge');
 
     if (count > 0) {
@@ -621,6 +693,7 @@ function updateInputCount() {
 
 function isIssueRow(r) {
     return r.name === '（未指定人員）' ||
+        Boolean(r.needsManualCheck) ||
         (r.notes && (r.notes.includes('未建檔姓名') || r.notes.includes('需人工確認金額')));
 }
 
@@ -638,10 +711,10 @@ function updateFilterIssuesBtn() {
 
     btn.classList.remove('hidden');
     if (filterIssuesOnly) {
-        btn.className = 'py-2 px-3 rounded-lg text-xs font-semibold border border-amber-500 bg-amber-500 text-white transition-all flex items-center gap-1.5 shadow-sm cursor-pointer';
+        btn.className = 'py-2 px-3 rounded-lg text-xs font-semibold border border-amber-500 bg-amber-500 text-white transition-colors flex items-center gap-1.5 shadow-sm cursor-pointer';
         btnText.textContent = `顯示全部 (已篩出 ${filteredData.length} 筆)`;
     } else {
-        btn.className = 'py-2 px-3 rounded-lg text-xs font-medium border border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 transition-all flex items-center gap-1.5 shadow-sm cursor-pointer';
+        btn.className = 'py-2 px-3 rounded-lg text-xs font-medium border border-amber-300 bg-amber-50 text-amber-800 hover:bg-amber-100 transition-colors flex items-center gap-1.5 shadow-sm cursor-pointer';
         btnText.textContent = `只看需確認 (${issueCount})`;
     }
 }
@@ -654,16 +727,33 @@ function quickFilterByName(name) {
 }
 
 function filterData() {
-    const query = document.getElementById('nameFilter').value.trim();
+    const query = (document.getElementById('nameFilter')?.value || '').trim().toLowerCase();
     filteredData = parsedData.filter(r => {
-        const matchesQuery = !query || r.name.includes(query);
+        const matchesQuery = !query || [r.name, r.location, r.vendor, r.workContent, r.notes]
+            .some(val => String(val || '').toLowerCase().includes(query));
         const matchesIssue = !filterIssuesOnly || isIssueRow(r);
         return matchesQuery && matchesIssue;
     });
-    // Sort by date
-    filteredData.sort((a, b) => new Date(a.date) - new Date(b.date));
+    // 依日期與開始時間排序
+    filteredData.sort((a, b) => {
+        const dateDiff = String(a.date || '').localeCompare(String(b.date || ''));
+        if (dateDiff !== 0) return dateDiff;
+        return String(a.startTime || '').localeCompare(String(b.startTime || ''));
+    });
     renderTable();
     updateUIState();
+}
+
+function updateTotalAmountBadge() {
+    const totalBadge = document.getElementById('totalAmountBadge');
+    if (!totalBadge) return;
+    if (parsedData.length === 0) {
+        totalBadge.classList.add('hidden');
+        return;
+    }
+    const total = filteredData.reduce((sum, r) => sum + (parseInt(r.amount, 10) || 0), 0);
+    totalBadge.textContent = `合計 $${total.toLocaleString('zh-TW')}`;
+    totalBadge.classList.remove('hidden');
 }
 
 function updateUIState(duration = null) {
@@ -675,18 +765,20 @@ function updateUIState(duration = null) {
     const badge = document.getElementById('countBadge');
     badge.classList.toggle('hidden', !hasData);
 
-    const isFiltered = (nameFilter && nameFilter.value.trim() !== '') || filterIssuesOnly;
+    const nameFilterEl = document.getElementById('nameFilter');
+    const isFiltered = (nameFilterEl && nameFilterEl.value.trim() !== '') || filterIssuesOnly;
     let badgeText = isFiltered ? `${filteredData.length} / ${parsedData.length} 筆` : `${parsedData.length} 筆`;
     if (duration) {
-        badgeText += ` (耗時 ${duration}ms)`;
+        badgeText += ` (${duration}ms)`;
     }
     badge.textContent = badgeText;
 
+    updateTotalAmountBadge();
     updateFilterIssuesBtn();
 }
 
 function escapeHtml(str) {
-    if (!str) return '';
+    if (str === null || str === undefined) return '';
     return String(str)
         .replace(/&/g, '&amp;')
         .replace(/</g, '&lt;')
@@ -704,10 +796,11 @@ function renderAuditBanner(audit) {
 
     const issueCount = (audit.unrecognizedLines?.length || 0) +
         (audit.orphanSchedules?.length || 0) +
-        (audit.unknownNames?.length || 0);
+        (audit.unknownNames?.length || 0) +
+        (audit.manualAmountSchedules?.length || 0);
 
     if (issueCount === 0) {
-        banner.className = 'mx-6 mt-4 p-3.5 rounded-xl border bg-emerald-50/80 border-emerald-200 text-emerald-800 transition-all';
+        banner.className = 'mx-5 mt-4 p-3.5 rounded-xl border bg-emerald-50/80 border-emerald-200 text-emerald-800 transition-all';
         titleContainer.innerHTML = `
             <svg class="w-5 h-5 text-emerald-600 flex-shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <path d="M22 11.08V12a10 10 0 1 1-5.93-9.14"></path>
@@ -722,7 +815,7 @@ function renderAuditBanner(audit) {
         details.classList.add('hidden');
         banner.classList.remove('hidden');
     } else {
-        banner.className = 'mx-6 mt-4 p-4 rounded-xl border bg-amber-50/90 border-amber-200 text-amber-900 shadow-sm transition-all';
+        banner.className = 'mx-5 mt-4 p-4 rounded-xl border bg-amber-50/90 border-amber-200 text-amber-900 shadow-sm transition-all';
         titleContainer.innerHTML = `
             <svg class="w-5 h-5 text-amber-600 flex-shrink-0" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                 <path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3Z"></path>
@@ -736,7 +829,6 @@ function renderAuditBanner(audit) {
         `;
         toggleBtn.classList.remove('hidden');
 
-        // 組裝詳細資訊清單
         let detailsHtml = '';
 
         if (audit.unknownNames && audit.unknownNames.length > 0) {
@@ -749,10 +841,37 @@ function renderAuditBanner(audit) {
                         </svg>
                         未建檔姓名（共 ${audit.unknownNames.length} 位）
                     </div>
-                    <p class="text-slate-600 mb-1.5 leading-relaxed">已暫先為其產生成員資料（防止漏算），但因不在姓名對照表中，請確認是否為新同仁（點擊名字可在表格中篩選）：</p>
+                    <p class="text-slate-600 mb-1.5 leading-relaxed">已暫先為其產生成員資料（防止漏算），但因不在姓名對照表中，請確認是否為新同仁（點擊名字可在表格中篩選，或直接在表格內修改）：</p>
                     <div class="flex flex-wrap gap-1.5">
                         ${audit.unknownNames.map(n => `<button type="button" onclick="quickFilterByName('${escapeHtml(n)}')" class="px-2 py-0.5 bg-amber-100 hover:bg-amber-200 text-amber-800 rounded font-medium border border-amber-300/60 cursor-pointer transition-colors text-xs" title="點擊在表格中篩選 ${escapeHtml(n)}">${escapeHtml(n)}</button>`).join('')}
                     </div>
+                </div>
+            `;
+        }
+
+        if (audit.manualAmountSchedules && audit.manualAmountSchedules.length > 0) {
+            detailsHtml += `
+                <div class="p-2.5 bg-white/80 rounded-lg border border-amber-200/80">
+                    <div class="font-semibold text-amber-900 flex items-center gap-1.5 mb-1">
+                        <svg class="w-4 h-4 text-amber-600" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                            <circle cx="12" cy="12" r="10"></circle>
+                            <path d="M12 8v4"></path>
+                            <path d="M12 16h.01"></path>
+                        </svg>
+                        需人工確認金額（共 ${audit.manualAmountSchedules.length} 場）
+                    </div>
+                    <p class="text-slate-600 mb-1.5 leading-relaxed">以下場次的工作內容不在計費規則內，金額暫列為 0 元，請直接於表格內填入正確金額：</p>
+                    <ul class="space-y-1 text-slate-700 text-xs">
+                        ${audit.manualAmountSchedules.map(s => `
+                            <li class="flex items-center gap-2">
+                                <button type="button" onclick="scrollToSource(${s.lineNum})" class="text-xs font-mono bg-amber-100 hover:bg-amber-200 text-amber-800 px-1.5 py-0.5 rounded border border-amber-300/80 transition-colors flex items-center gap-1 flex-shrink-0 cursor-pointer" title="點擊跳轉到第 ${s.lineNum} 行">
+                                    <svg class="w-3 h-3 text-amber-700" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M12 2v4"/><path d="M12 18v4"/><path d="M2 12h4"/><path d="M18 12h4"/></svg>
+                                    第 ${s.lineNum} 行
+                                </button>
+                                <span class="truncate">${escapeHtml(s.date)} ${escapeHtml(s.startTime || '')} ${escapeHtml(s.location || '')} ${escapeHtml(s.workContent || '（無工作內容）')}</span>
+                            </li>
+                        `).join('')}
+                    </ul>
                 </div>
             `;
         }
@@ -831,21 +950,32 @@ function toggleAuditDetails() {
     }
 }
 
+function getRowVisualState(r) {
+    const isOrphan = r.name === '（未指定人員）';
+    const isUnknown = Boolean(r.notes && r.notes.includes('未建檔姓名'));
+    const isManualAmount = Boolean(r.needsManualCheck || (r.notes && r.notes.includes('需人工確認金額')));
+    const rowClass = isOrphan ? 'bg-red-50/50' : ((isUnknown || isManualAmount) ? 'bg-amber-50/40' : '');
+    return { isOrphan, isUnknown, isManualAmount, rowClass };
+}
+
 function renderTable() {
     const tbody = document.getElementById('resultBody');
+    if (filteredData.length === 0) {
+        tbody.innerHTML = `
+            <tr>
+                <td colspan="11" class="p-10 text-center text-slate-400 text-sm">
+                    沒有符合篩選條件的資料
+                </td>
+            </tr>`;
+        return;
+    }
+
     tbody.innerHTML = filteredData.map(r => {
-        const isOrphan = r.name === '（未指定人員）';
-        const isUnknown = r.notes && r.notes.includes('未建檔姓名');
-        const rowClass = isOrphan ? 'bg-red-50/50' : (isUnknown ? 'bg-amber-50/40' : '');
-        const nameDisplay = isOrphan
-            ? '<span class="text-red-600 font-bold bg-red-100/80 px-2 py-0.5 rounded text-xs">（未指定人員）</span>'
-            : (isUnknown
-                ? `<span class="text-amber-900 font-medium">${escapeHtml(r.name)}</span> <span class="text-[10px] bg-amber-100 text-amber-700 px-1 py-0.5 rounded font-normal">未建檔</span>`
-                : escapeHtml(r.name));
+        const { isOrphan, isUnknown, isManualAmount, rowClass } = getRowVisualState(r);
 
         // 定位按鈕 SVG
         const locateBtnHtml = r.sourceLineStart
-            ? `<button class="locate-btn" onclick="scrollToSource(${r.sourceLineStart}, ${r.sourceLineEnd || r.sourceLineStart})" title="定位到原文第 ${r.sourceLineStart} 行">
+            ? `<button type="button" class="locate-btn" onclick="scrollToSource(${r.sourceLineStart}, ${r.sourceLineEnd || r.sourceLineStart})" title="定位到原文第 ${r.sourceLineStart} 行">
                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
                    <circle cx="12" cy="12" r="3"/>
                    <path d="M12 2v4"/><path d="M12 18v4"/>
@@ -854,21 +984,179 @@ function renderTable() {
                </button>`
             : '';
 
+        const nameInputClass = isOrphan
+            ? 'cell-input text-red-600 font-bold text-sm min-w-[110px]'
+            : (isUnknown
+                ? 'cell-input text-amber-900 font-medium text-sm min-w-[84px]'
+                : 'cell-input text-slate-800 font-medium text-sm min-w-[84px]');
+
+        const unknownBadge = isUnknown
+            ? '<span data-role="unknown-badge" class="text-[10px] bg-amber-100 text-amber-700 px-1 py-0.5 rounded font-normal whitespace-nowrap flex-shrink-0">未建檔</span>'
+            : '';
+
+        const amountWarnClass = isManualAmount ? 'cell-input-warn' : '';
+
         return `
-        <tr class="hover:bg-indigo-50/30 transition-colors group ${rowClass}">
+        <tr data-row-id="${r._id}" class="hover:bg-indigo-50/30 transition-colors ${rowClass}">
             <td class="p-2 text-center">${locateBtnHtml}</td>
-            <td class="p-4 text-slate-600 text-sm">${escapeHtml(r.date)}</td>
-            <td class="p-4 text-slate-800 font-medium text-sm">${nameDisplay}</td>
-            <td class="p-4 text-slate-600 font-mono text-xs">${escapeHtml(r.startTime)}</td>
-            <td class="p-4 text-slate-600 text-sm">${escapeHtml(r.location)}</td>
-            <td class="p-4 text-slate-600 text-sm">${escapeHtml(r.vendor)}</td>
-            <td class="p-4 text-slate-600 text-sm">${escapeHtml(r.workContent)}</td>
-            <td class="p-4 text-slate-700 font-medium text-sm">${escapeHtml(r.amount)}</td>
-            <td class="p-4 text-slate-500 text-sm">${escapeHtml(r.paymentStatus)}</td>
-            <td class="p-4 text-slate-500 text-xs italic">${escapeHtml(r.notes)}</td>
-            <td class="p-4 text-slate-700 font-medium text-sm">${escapeHtml(r.amount2)}</td>
+            <td class="p-3 text-slate-600 text-sm whitespace-nowrap">${escapeHtml(r.date)}</td>
+            <td class="p-2 text-sm">
+                <div class="flex items-center gap-1">
+                    <input type="text" data-id="${r._id}" data-field="name" value="${escapeHtml(r.name)}" class="${nameInputClass}" aria-label="姓名">
+                    ${unknownBadge}
+                </div>
+            </td>
+            <td class="p-3 text-slate-600 font-mono text-xs whitespace-nowrap">${escapeHtml(r.startTime)}</td>
+            <td class="p-3 text-slate-600 text-sm whitespace-nowrap">${escapeHtml(r.location)}</td>
+            <td class="p-3 text-slate-600 text-sm whitespace-nowrap">${escapeHtml(r.vendor)}</td>
+            <td class="p-3 text-slate-600 text-sm">${escapeHtml(r.workContent)}</td>
+            <td class="p-2 text-sm">
+                <input type="number" min="0" step="100" data-id="${r._id}" data-field="amount" value="${escapeHtml(r.amount)}" class="cell-input cell-input-num text-slate-700 font-medium text-sm ${amountWarnClass}" aria-label="金額">
+            </td>
+            <td class="p-2 text-sm">
+                <select data-id="${r._id}" data-field="paymentStatus" class="cell-select text-slate-600 text-sm min-w-[68px]" aria-label="收款狀態">
+                    <option value="未收" ${r.paymentStatus === '未收' ? 'selected' : ''}>未收</option>
+                    <option value="已收" ${r.paymentStatus === '已收' ? 'selected' : ''}>已收</option>
+                </select>
+            </td>
+            <td class="p-2 text-xs">
+                <input type="text" data-id="${r._id}" data-field="notes" value="${escapeHtml(r.notes)}" class="cell-input text-slate-500 text-xs italic min-w-[120px]" aria-label="備註">
+            </td>
+            <td class="p-2 text-sm">
+                <input type="number" min="0" step="100" data-id="${r._id}" data-field="amount2" value="${escapeHtml(r.amount2)}" class="cell-input cell-input-num text-slate-700 font-medium text-sm" aria-label="金額2">
+            </td>
         </tr>`;
     }).join('');
+}
+
+function removeNoteSegments(notes, predicate) {
+    if (!notes) return '';
+    return notes
+        .split('；')
+        .map(s => s.trim())
+        .filter(s => s && !predicate(s))
+        .join('；');
+}
+
+function syncRowVisuals(tr, row) {
+    if (!tr || !row) return;
+    const { isOrphan, isUnknown, isManualAmount, rowClass } = getRowVisualState(row);
+    tr.className = `hover:bg-indigo-50/30 transition-colors ${rowClass}`;
+
+    const nameInput = tr.querySelector('[data-field="name"]');
+    if (nameInput) {
+        nameInput.className = isOrphan
+            ? 'cell-input text-red-600 font-bold text-sm min-w-[110px]'
+            : (isUnknown
+                ? 'cell-input text-amber-900 font-medium text-sm min-w-[84px]'
+                : 'cell-input text-slate-800 font-medium text-sm min-w-[84px]');
+        const badge = tr.querySelector('[data-role="unknown-badge"]');
+        if (badge && !isUnknown) {
+            badge.remove();
+        }
+    }
+
+    const amountInput = tr.querySelector('[data-field="amount"]');
+    if (amountInput) {
+        amountInput.classList.toggle('cell-input-warn', isManualAmount);
+    }
+
+    const notesInput = tr.querySelector('[data-field="notes"]');
+    if (notesInput && document.activeElement !== notesInput) {
+        notesInput.value = row.notes || '';
+    }
+}
+
+function handleTableInlineInput(e) {
+    const target = e.target;
+    const id = parseInt(target.dataset?.id, 10);
+    const field = target.dataset?.field;
+    if (!id || !field) return;
+
+    const row = parsedData.find(r => r._id === id);
+    if (!row) return;
+
+    if (field === 'amount') {
+        const oldAmount = row.amount;
+        const raw = target.value.trim();
+        const nextAmount = raw === '' ? '0' : String(Math.max(0, parseInt(raw, 10) || 0));
+        row.amount = nextAmount;
+        if (row.amount2 === oldAmount) {
+            row.amount2 = nextAmount;
+            const tr = target.closest('tr');
+            const amount2Input = tr?.querySelector('[data-field="amount2"]');
+            if (amount2Input) amount2Input.value = nextAmount;
+        }
+        updateTotalAmountBadge();
+    } else if (field === 'amount2') {
+        const raw = target.value.trim();
+        row.amount2 = raw === '' ? '0' : String(Math.max(0, parseInt(raw, 10) || 0));
+    } else if (field === 'notes') {
+        row.notes = target.value;
+    }
+}
+
+function handleTableInlineChange(e) {
+    const target = e.target;
+    const id = parseInt(target.dataset?.id, 10);
+    const field = target.dataset?.field;
+    if (!id || !field) return;
+
+    const row = parsedData.find(r => r._id === id);
+    if (!row) return;
+    const tr = target.closest('tr');
+
+    if (field === 'name') {
+        const trimmed = target.value.trim();
+        if (!trimmed) {
+            row.name = '（未指定人員）';
+            target.value = row.name;
+        } else {
+            row.name = convertName(trimmed);
+            target.value = row.name;
+            if (row.name !== '（未指定人員）') {
+                row.notes = removeNoteSegments(
+                    row.notes,
+                    seg => seg === '未分配人員' || seg.startsWith('未建檔姓名')
+                );
+            }
+        }
+        syncRowVisuals(tr, row);
+        updateFilterIssuesBtn();
+    } else if (field === 'amount') {
+        const oldAmount = row.amount;
+        const normalizedNum = Math.max(0, parseInt(target.value, 10) || 0);
+        const normalizedStr = String(normalizedNum);
+        target.value = normalizedStr;
+        row.amount = normalizedStr;
+        if (row.amount2 === oldAmount) {
+            row.amount2 = normalizedStr;
+            const amount2Input = tr?.querySelector('[data-field="amount2"]');
+            if (amount2Input) amount2Input.value = normalizedStr;
+        }
+        if (normalizedNum > 0) {
+            row.needsManualCheck = false;
+            row.notes = removeNoteSegments(row.notes, seg => seg === '需人工確認金額');
+        }
+        syncRowVisuals(tr, row);
+        updateTotalAmountBadge();
+        updateFilterIssuesBtn();
+    } else if (field === 'amount2') {
+        const normalizedNum = Math.max(0, parseInt(target.value, 10) || 0);
+        const normalizedStr = String(normalizedNum);
+        target.value = normalizedStr;
+        row.amount2 = normalizedStr;
+    } else if (field === 'paymentStatus') {
+        row.paymentStatus = target.value;
+    } else if (field === 'notes') {
+        row.notes = target.value.trim();
+        target.value = row.notes;
+        if (!row.notes.includes('需人工確認金額')) {
+            row.needsManualCheck = false;
+        }
+        syncRowVisuals(tr, row);
+        updateFilterIssuesBtn();
+    }
 }
 
 function handleDownloadCsv() {
@@ -896,19 +1184,26 @@ async function handleCopyToClipboard() {
     try {
         await navigator.clipboard.writeText(rows.join('\n'));
         const btn = document.getElementById('copyBtn');
-        const defaultHTML = '<i data-lucide="copy" class="w-4 h-4"></i> 複製';
-        const defaultClass = 'bg-gradient-to-r from-indigo-500 to-purple-500 hover:from-indigo-600 hover:to-purple-600 text-white py-2 px-4 rounded-lg text-sm flex items-center gap-2 transition-all shadow-md hover:shadow-lg font-medium';
+        const defaultHTML = `
+            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <rect width="14" height="14" x="8" y="8" rx="2" ry="2"></rect>
+                <path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"></path>
+            </svg>
+            複製`;
+        const defaultClass = 'bg-indigo-600 hover:bg-indigo-700 text-white py-2 px-4 rounded-lg text-sm flex items-center gap-1.5 transition-colors shadow-sm font-medium cursor-pointer';
 
         if (copyBtnTimer) clearTimeout(copyBtnTimer);
 
-        btn.innerHTML = '<i data-lucide="check" class="w-4 h-4"></i> 已複製';
-        btn.className = 'bg-emerald-500 hover:bg-emerald-600 text-white py-2 px-4 rounded-lg text-sm flex items-center gap-2 transition-all shadow-md font-medium';
-        lucide.createIcons();
+        btn.innerHTML = `
+            <svg class="w-4 h-4" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+                <polyline points="20 6 9 17 4 12"></polyline>
+            </svg>
+            已複製`;
+        btn.className = 'bg-emerald-600 hover:bg-emerald-700 text-white py-2 px-4 rounded-lg text-sm flex items-center gap-1.5 transition-colors shadow-sm font-medium cursor-pointer';
 
         copyBtnTimer = setTimeout(() => {
             btn.innerHTML = defaultHTML;
             btn.className = defaultClass;
-            lucide.createIcons();
             copyBtnTimer = null;
         }, 2000);
     } catch (e) { alert('複製失敗'); }
@@ -954,4 +1249,3 @@ function scrollToSource(startLine, endLine) {
         behavior: 'smooth'
     });
 }
-
