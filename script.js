@@ -734,11 +734,11 @@ function filterData() {
         const matchesIssue = !filterIssuesOnly || isIssueRow(r);
         return matchesQuery && matchesIssue;
     });
-    // 依日期與開始時間排序
+    // 僅依日期排序，同一天內維持原本貼上的先後順序
     filteredData.sort((a, b) => {
         const dateDiff = String(a.date || '').localeCompare(String(b.date || ''));
         if (dateDiff !== 0) return dateDiff;
-        return String(a.startTime || '').localeCompare(String(b.startTime || ''));
+        return (a._id || 0) - (b._id || 0);
     });
     renderTable();
     updateUIState();
