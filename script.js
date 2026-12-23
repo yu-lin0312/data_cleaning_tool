@@ -67,16 +67,23 @@ const MAIN_FEES = {
 };
 
 const OTHER_FEES = {
-    '頭七~滿七': 500, '女兒旬': 500, '接體空跑': 500, '退冰': 300, '驗屍/復驗': 500,
+    '頭七~滿七': 500, '女兒旬': 500, '孝男旬': 500, '接體空跑': 500, '退冰': 300, '驗屍/復驗': 500, '驗臭屍': 1000,
     '佈置': 500, '扶棺': 500, '安主/安位': 1000, '返主': 1000, '顧SPA': 500, '教會出殯': 1200, '移靈': 500,
-    '移體': 500, '洗穿': 500
+    '移體': 500, '洗穿': 500, '更衣': 500, '燒庫': 500, '送火/火化': 1000, '扛夫': 1200, '樹葬': 1000,
+    '撿骨': 1500, '特殊清潔': 2000
 };
 
 const SPECIAL_RULES = {
     '台南聖恩/龍巖 禮生出殯': 1500,
     '高雄聖恩 禮生出殯': 1400,
     '高雄龍巖 禮生扶棺': 1400,
-    '柳營/新營 禮生出殯': 2000,
+    '台南北區(新營/柳營/佳里/學甲/七股/東山) 禮生出殯/扶棺': 2000,
+    '林園/大寮/岡山/東港/內埔/高樹/長治/田寮 入殮出殯': 1900,
+    '婉瑜 內門/旗山/杉林 入殮出殯': 2500,
+    '里港/枋寮 出殯 ／ 牡丹 出殯': '1500 / 2200',
+    '龍巖 佈置 林園/大樹/美濃/心燈/圓滿館': 1000,
+    '龍巖 佈置 枋寮/VIP': 1500,
+    '俊士 禮生 文自路/林園/屏東/福居園': 1200,
     '林園 禮生': 1200,
     '台南山上鄉 入殮出殯/禮生': 1500,
     '接臭屍 / 臭臭入殮出殯': '2000 / 2500'
@@ -86,10 +93,20 @@ const COMBO_FEES = {
     '洗穿+化妝+入殮出殯': 2400,
     '洗穿+入殮出殯': 2200,
     '化妝/更衣+入殮出殯': 2200,
+    '入殮出殯+回洗': 2200,
     '入殮出殯+禮生': 1900,
     '加衣/更衣+入殮': 1500,
-    '出殯+回洗': 1500
+    '出殯+回洗': 1500,
+    '佈置+燒庫': 1500
 };
+
+// 外地加價地點清單（依 2024/07~2025/09 總帳統計）
+const TAINAN_REMOTE_LOCATIONS = ['新營', '柳營', '佳里', '學甲', '七股', '東山'];
+const SURCHARGE_1900_LOCATIONS = ['林園', '大寮', '岡山', '東港', '內埔', '高樹', '長治', '田寮'];
+const WANYU_REMOTE_LOCATIONS = ['內門', '旗山', '杉林'];
+const LONGYAN_DECOR_1000_LOCATIONS = ['林園', '大樹', '美濃', '心燈', '圓滿館'];
+const JUNSHI_1200_LOCATIONS = ['文自路', '林園', '屏東', '福居園'];
+function locationIncludesAny(loc, list) { return Boolean(loc) && list.some(k => loc.includes(k)); }
 
 // Helper Functions
 function isProjectVendor(vendor) { return vendor && projectVendors.some(pv => vendor.includes(pv)); }
@@ -121,6 +138,12 @@ function normalizeWorkContent(content) {
     normalized = normalized.replace(/禮扛/g, '禮生扛棺');
     normalized = normalized.replace(/入冰/g, '入殮退冰');
     normalized = normalized.replace(/午夜(?!功德)/g, '午夜功德');
+    normalized = normalized.replace(/布置/g, '佈置');
+    normalized = normalized.replace(/拚廳|拼聽|拚聽/g, '拼廳');
+    normalized = normalized.replace(/反主/g, '返主');
+    normalized = normalized.replace(/(?<!入殮)出殯\+?禮生/g, '禮生出殯');
+    normalized = normalized.replace(/禮生\+出殯/g, '禮生出殯');
+    normalized = normalized.replace(/扶棺禮生/g, '禮生扶棺');
     return normalized;
 }
 
@@ -252,7 +275,18 @@ function _computeAmount(workContent, vendor, location) {
     if (/林園/.test(content) && /禮生/.test(content)) return { amount: 1200, needsManualCheck: false };
     if (/臭臭/.test(content) && /入殮出殯/.test(content)) return { amount: 2500, needsManualCheck: false };
     if (/接臭屍/.test(content)) return { amount: 2000, needsManualCheck: false };
-    if ((/柳營/.test(location) || /新營/.test(location)) && /禮生出殯/.test(content)) return { amount: 2000, needsManualCheck: false };
+    // 外地加價（依地點）
+    if (locationIncludesAny(location, TAINAN_REMOTE_LOCATIONS) && /禮生出殯|禮生扶棺|禮生扛棺/.test(content)) return { amount: 2000, needsManualCheck: false };
+    if (/婉瑜|玄妙/.test(vendor) && locationIncludesAny(location, WANYU_REMOTE_LOCATIONS) && /^入殮出殯(\+?回洗)?$/.test(content)) return { amount: 2500, needsManualCheck: false };
+    if (locationIncludesAny(location, SURCHARGE_1900_LOCATIONS) && /^入殮出殯$/.test(content)) return { amount: 1900, needsManualCheck: false };
+    if (/^出殯$/.test(content) && /牡丹/.test(location)) return { amount: 2200, needsManualCheck: false };
+    if (/^出殯$/.test(content) && /里港|枋寮/.test(location)) return { amount: 1500, needsManualCheck: false };
+    if (/龍巖/.test(vendor) && !/台南龍巖/.test(vendor) && /^佈置$/.test(content)) {
+        if (/枋寮/.test(location) || /vip/i.test(location)) return { amount: 1500, needsManualCheck: false };
+        if (locationIncludesAny(location, LONGYAN_DECOR_1000_LOCATIONS)) return { amount: 1000, needsManualCheck: false };
+    }
+    if (/俊士/.test(vendor) && /^禮生$/.test(content) && locationIncludesAny(location, JUNSHI_1200_LOCATIONS)) return { amount: 1200, needsManualCheck: false };
+    if (/驗臭屍/.test(content)) return { amount: 1000, needsManualCheck: false };
     if ((/台南聖恩/.test(vendor) || /台南龍巖/.test(vendor)) && /禮生出殯/.test(content)) return { amount: 1500, needsManualCheck: false };
     if (/高雄聖恩/.test(vendor) && /禮生出殯/.test(content)) return { amount: 1400, needsManualCheck: false };
     if (/高雄龍巖/.test(vendor) && /禮生扶棺|禮生扛棺/.test(content)) return { amount: 1400, needsManualCheck: false };
@@ -265,6 +299,7 @@ function _computeAmount(workContent, vendor, location) {
     if (/化妝/.test(content) && /入殮出殯/.test(content) && !/更衣/.test(content)) return { amount: 2200, needsManualCheck: false };
     if (/更衣/.test(content) && /入殮出殯/.test(content) && !/化妝/.test(content)) return { amount: 2200, needsManualCheck: false };
     if ((/加衣/.test(content) || /更衣/.test(content)) && /入殮/.test(content) && !/出殯/.test(content)) return { amount: 1500, needsManualCheck: false };
+    if (/入殮/.test(content) && /出殯/.test(content) && /回洗/.test(content)) return { amount: 2200, needsManualCheck: false };
     if (/出殯/.test(content) && /回洗/.test(content)) return { amount: 1500, needsManualCheck: false };
     if (/入殮出殯/.test(content) && /\+禮生/.test(content)) return { amount: 1900, needsManualCheck: false };
     if (/入殮/.test(content) && /出殯/.test(content) && /禮生/.test(content)) return { amount: 1900, needsManualCheck: false };
@@ -272,10 +307,13 @@ function _computeAmount(workContent, vendor, location) {
     // Main Items
     if (/午夜功德|午夜/.test(content)) return { amount: 2000, needsManualCheck: false };
     if (/換罐樹葬/.test(content)) return { amount: 2000, needsManualCheck: false };
+    if (/樹葬/.test(content)) return { amount: 1000, needsManualCheck: false };
+    if (/特殊清潔/.test(content)) return { amount: 2000, needsManualCheck: false };
+    if (/撿骨/.test(content)) return { amount: 1500, needsManualCheck: false };
     if (/半日功德|半日燒庫|^半日$/.test(content)) return { amount: 1000, needsManualCheck: false };
     if (/佛教藥懺/.test(content)) return { amount: 500, needsManualCheck: false };
     if (/頭七.*燒庫|頭七\+燒庫/.test(content)) return { amount: 500, needsManualCheck: false };
-    if (/頭七|二七|三七|五七|滿七|女兒旬|女兒七/.test(content)) return { amount: 500, needsManualCheck: false };
+    if (/頭七|二七|三七|五七|滿七|女兒旬|女兒七|孝男旬|孝女旬/.test(content)) return { amount: 500, needsManualCheck: false };
     if (/接體空跑/.test(content)) return { amount: 500, needsManualCheck: false };
     if (/接體/.test(content)) return { amount: 1200, needsManualCheck: false };
     if (/入殮退冰/.test(content)) return { amount: 1300, needsManualCheck: false };
@@ -283,8 +321,11 @@ function _computeAmount(workContent, vendor, location) {
     if (/驗屍|復驗|相相驗/.test(content)) return { amount: 500, needsManualCheck: false };
     if (/豎靈/.test(content)) return { amount: 500, needsManualCheck: false };
     if (/引魂/.test(content)) return { amount: 500, needsManualCheck: false };
+    if (/佈置/.test(content) && /燒庫/.test(content)) return { amount: 1500, needsManualCheck: false };
+    if (/燒庫/.test(content)) return { amount: 500, needsManualCheck: false };
     if (/佈置/.test(content)) return { amount: 500, needsManualCheck: false };
     if (/洗穿/.test(content)) return { amount: 500, needsManualCheck: false };
+    if (/更衣/.test(content) && !/入殮|出殯/.test(content)) return { amount: 500, needsManualCheck: false };
     if (/安主|安位/.test(content)) return { amount: 1000, needsManualCheck: false };
     if (/返主/.test(content)) return { amount: 1000, needsManualCheck: false };
     if (/晉塔|進塔/.test(content)) return { amount: 1000, needsManualCheck: false };
@@ -297,7 +338,9 @@ function _computeAmount(workContent, vendor, location) {
     // Standard Items
     if (/扶棺/.test(content) && !/禮生/.test(content)) return { amount: 500, needsManualCheck: false };
     if (/入殮扛夫/.test(content) || (/入殮/.test(content) && /扛夫/.test(content))) return { amount: 1700, needsManualCheck: false };
+    if (/扛夫/.test(content) && !/入殮/.test(content)) return { amount: 1200, needsManualCheck: false };
     if (/入殮火化|入殮送火/.test(content)) return { amount: 1000, needsManualCheck: false };
+    if (/送火|火化/.test(content) && !/入殮|出殯/.test(content)) return { amount: 1000, needsManualCheck: false };
     if (/入殮出殯/.test(content) || (/入殮/.test(content) && /出殯/.test(content))) return { amount: 1700, needsManualCheck: false };
     if (/禮生扶棺|禮生扛棺/.test(content)) return { amount: 1500, needsManualCheck: false };
     if (/禮生出殯/.test(content)) return { amount: 1400, needsManualCheck: false };
@@ -321,7 +364,8 @@ const WORK_KEYWORDS = [
     '安主', '安位', '返主', '晉塔', '進塔', '招待', '拼廳', '扶棺', '洗身', '洗穿', '化妝', '更衣',
     '燒庫', '回洗', '加衣', '火化', '扛棺', '扛夫', '半日', '午夜', '藥懺', '頭七', '二七', '三七',
     '五七', '滿七', '女兒旬', '女兒七', 'SPA', 'spa', '移靈', '移體', '教會', '送火', '入出', '禮出',
-    '禮扶', '禮扛', '入冰', '換罐', '樹葬', '協助', '告別式', '調'
+    '禮扶', '禮扛', '入冰', '換罐', '樹葬', '協助', '告別式', '調',
+    '布置', '拚廳', '拼聽', '拚聽', '清潔', '撿骨', '孝男旬', '孝女旬', '反主', '臭屍'
 ];
 
 function splitNamesAndWork(text, unknownNamesSet = null) {
